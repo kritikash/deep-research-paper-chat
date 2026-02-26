@@ -2,17 +2,21 @@
 from datetime import datetime
 from typing import List, Literal, Optional
 
-from crewai import LLM, Agent
+from crewai import LLM, Agent, Crew, Task, Process
 from crewai.flow import Flow, listen, persist, router, start
 from pydantic import BaseModel, Field
 
-from crewai_flow_workshop1.tools.deep_research_paper import (
-    DeepResearchPaper,  # Using the local tool
-)
+# from crewai_flow_workshop1.tools.deep_research_paper import (
+#     DeepResearchPaper,  # Using the local tool
+# )
+from crewai.knowledge.source.excel_knowledge_source import ExcelKnowledgeSource
+
 
 # from deep_research_paper_tool.tool import DeepResearchPaper # Importing tool from crewai tool repository
 
-
+excel_source = ExcelKnowledgeSource(
+    file_paths=["itonicsMockData.xlsx"]
+)
 class Message(BaseModel):
     role: Literal["user", "assistant"] = "user"
     content: str
@@ -31,23 +35,21 @@ class Source(BaseModel):
     relevant_content: str
 
 
-class SearchResult(BaseModel):
-    research_summary: str = Field(
-        description="A comprehensive research summary that combines all found sources with inline URL citations. "
-        "Each piece of information must be followed by its source URL in parentheses format: (URL). "
-        "The summary should be organized by topics/themes and present a cohesive narrative."
-    )
-    sources_list: List[Source] = Field(
-        description="Complete list of all sources used in the research summary for reference."
-    )
+class InnovationResult(BaseModel):
+
+    summary: str
+    ideas_found: int = 0
+    categories_covered: List[str] = []
 
 
 class FlowState(BaseModel):
-    user_message: str = "help me researching on the latest trends in ai"
+    id: str = ""
+    user_message: str = ""
     message_history: List[Message] = []
+    innovation_query: str = ""
+    innovation_result: Optional[InnovationResult] = None
     research_query: Optional[str] = None
-    user_intent: Optional[Literal["research", "conversation"]] = None
-    search_result: Optional[SearchResult] = None
+    user_intent: str = ""
 
 
 @persist()
@@ -155,12 +157,13 @@ class DeepResearchFlow(Flow[FlowState]):
         5. **Stay engaging**: Keep the conversation flowing and be personable
 
         === GUIDANCE OPPORTUNITIES ===
-        When appropriate, you may suggest research on:
-        - Scientific papers and studies
+        You have access to an internal innovation knowledge base (Excel data with innovation ideas, trends, and insights).
+        When appropriate, you may suggest the user ask research questions to explore:
+        - Innovation ideas and trends from the knowledge base
         - Market trends and analysis
-        - Technical deep-dives
-        - Data-driven insights
-        - Current events and developments
+        - Technical deep-dives on specific topics
+        - Data-driven insights from internal data
+        - Categories and themes in the innovation pipeline
 
         === RESPONSE STYLE ===
         - Be conversational and natural
@@ -183,52 +186,58 @@ class DeepResearchFlow(Flow[FlowState]):
     def handle_research(self):
         print(f"Starting research with query: {self.state.research_query}")
 
-        # Create an Agent for deep research
+        # Create an Agent that will use the Excel knowledge base
         analyst = Agent(
-            role="Deep Research Specialist",
-            goal="Conduct comprehensive research on specific queries, returning a summary response and detailed sources data",
-            backstory="You are an expert researcher with access to academic databases and research sources. "
-            "You excel at finding relevant scholarly papers, studies, and research findings, "
-            "synthesizing multiple academic sources, and providing comprehensive insights from credible research.",
-            tools=[DeepResearchPaper(query="This is a good day")],
+            role="Innovation & Research Analyst",
+            goal="Analyze the internal knowledge base to find relevant innovation ideas, trends, and insights for the user's query",
+            backstory="You are an expert analyst with deep access to an internal innovation knowledge base. "
+            "You excel at finding relevant ideas, categorizing innovation trends, and providing "
+            "comprehensive insights based on internal data. Always ground your answers in the data available.",
             verbose=True,
         )
 
-        # Create an Agent for deep research
-        analyst = Agent(
-            role="Deep Research Specialist",
-            goal="Conduct comprehensive research on specific queries, returning a summary response and detailed sources data",
-            backstory="You are an expert researcher with access to academic databases and research sources. "
-            "You excel at finding relevant scholarly papers, studies, and research findings, "
-            "synthesizing multiple academic sources, and providing comprehensive insights from credible research.",
-            tools=[DeepResearchPaper(query="This is a bad day")],
+        # Create a research task
+        research_task = Task(
+            description=f"""
+            Analyze the internal knowledge base to answer the following query:
+            {self.state.research_query}
+
+            INSTRUCTIONS:
+            - Search through the available knowledge base thoroughly
+            - Find all relevant innovation ideas, trends, and data points
+            - Synthesize the findings into a comprehensive summary
+            - Mention specific ideas, categories, or entries you found
+            - If the knowledge base doesn't contain relevant information, say so clearly
+
+            OUTPUT FORMAT:
+            Provide a clear, well-structured summary of your findings from the knowledge base.
+            Include the number of relevant ideas found and the categories they cover.
+            """,
+            expected_output="A comprehensive summary of findings from the knowledge base, including relevant ideas, categories, and insights.",
+            agent=analyst,
+        )
+
+        # Create a Crew with the Excel knowledge source
+        research_crew = Crew(
+            agents=[analyst],
+            tasks=[research_task],
+            knowledge_sources=[excel_source],
+            process=Process.sequential,
             verbose=True,
         )
 
+        # Execute the crew
+        research_result = research_crew.kickoff()
 
-        # Execute the research
-        task = f"""
-        You must research and provide comprehensive information about the query:{self.state.research_query}
-
-        OUTPUT FORMAT REQUIREMENTS:
-        - Write a comprehensive summary that combines ALL found sources into a single, cohesive narrative
-        - Each piece of information MUST be immediately followed by its source URL in parentheses: (https://example.com/source)
-        - sources_list: Include ALL sources used, with url, title, and relevant_content for each. Every fact, finding, or piece of information must be cited with its URL.
-
-        <example>
-        Example:
-        "According to recent research, AI adoption is increasing rapidly (https://example.com/source1), while challenges remain in implementation (https://example.com/source2)."
-        </example>
-        """
-
-        research_result = analyst.kickoff(task, response_format=SearchResult)
-
-        self.state.search_result = research_result.pydantic
+        # Store the result
+        result_text = str(research_result)
+        self.state.innovation_result = InnovationResult(summary=result_text)
 
         # Add the research result to conversation history
-        self.add_message("assistant", self.state.search_result.research_summary)
+        self.add_message("assistant", result_text)
 
-        return self.state.model_dump()
+        print(f"Research result: {result_text}")
+        return result_text
 
 
 def kickoff():
