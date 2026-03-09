@@ -6,17 +6,19 @@ from crewai import LLM, Agent, Crew, Task, Process
 from crewai.flow import Flow, listen, persist, router, start
 from pydantic import BaseModel, Field
 
+from crewai_flow_workshop1.tools.pinecone_earch_tool import PineconeSearchTool
+
 # from crewai_flow_workshop1.tools.deep_research_paper import (
 #     DeepResearchPaper,  # Using the local tool
 # )
-from crewai.knowledge.source.excel_knowledge_source import ExcelKnowledgeSource
+# from crewai.knowledge.source.excel_knowledge_source import ExcelKnowledgeSource
 
 
 # from deep_research_paper_tool.tool import DeepResearchPaper # Importing tool from crewai tool repository
 
-excel_source = ExcelKnowledgeSource(
-    file_paths=["itonicsMockData.xlsx"]
-)
+# excel_source = ExcelKnowledgeSource(
+#     file_paths=["itonicsMockData.xlsx"]
+# )
 class Message(BaseModel):
     role: Literal["user", "assistant"] = "user"
     content: str
@@ -44,7 +46,7 @@ class InnovationResult(BaseModel):
 
 class FlowState(BaseModel):
     id: str = ""
-    user_message: str = ""
+    user_message: str = "I have an idea regarding how to improve supply chain forecasting, can you tell me which ideas are already raised?"
     message_history: List[Message] = []
     innovation_query: str = ""
     innovation_result: Optional[InnovationResult] = None
@@ -185,6 +187,7 @@ class DeepResearchFlow(Flow[FlowState]):
     @listen("research")
     def handle_research(self):
         print(f"Starting research with query: {self.state.research_query}")
+        
 
         # Create an Agent that will use the Excel knowledge base
         analyst = Agent(
@@ -194,11 +197,13 @@ class DeepResearchFlow(Flow[FlowState]):
             "You excel at finding relevant ideas, categorizing innovation trends, and providing "
             "comprehensive insights based on internal data. Always ground your answers in the data available.",
             verbose=True,
+            tools=[PineconeSearchTool()],
+ 
         )
+        
 
         # Create a research task
-        research_task = Task(
-            description=f"""
+        research_task = f"""
             Analyze the internal knowledge base to answer the following query:
             {self.state.research_query}
 
@@ -212,26 +217,16 @@ class DeepResearchFlow(Flow[FlowState]):
             OUTPUT FORMAT:
             Provide a clear, well-structured summary of your findings from the knowledge base.
             Include the number of relevant ideas found and the categories they cover.
-            """,
-            expected_output="A comprehensive summary of findings from the knowledge base, including relevant ideas, categories, and insights.",
-            agent=analyst,
-        )
+            
+            The expected output is a comprehensive summary of findings from the knowledge base, including relevant ideas, categories, and insights.
+            """
+            
 
-        # Create a Crew with the Excel knowledge source
-        research_crew = Crew(
-            agents=[analyst],
-            tasks=[research_task],
-            knowledge_sources=[excel_source],
-            process=Process.sequential,
-            verbose=True,
-        )
-
-        # Execute the crew
-        research_result = research_crew.kickoff()
+        research_result = analyst.kickoff(research_task) # respose_format=InnovationResult
 
         # Store the result
         result_text = str(research_result)
-        self.state.innovation_result = InnovationResult(summary=result_text)
+        # self.state.innovation_result = research_result.pydantic
 
         # Add the research result to conversation history
         self.add_message("assistant", result_text)
