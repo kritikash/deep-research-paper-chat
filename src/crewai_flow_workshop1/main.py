@@ -44,6 +44,35 @@ class InnovationResult(BaseModel):
     categories_covered: List[str] = []
 
 
+class IndexRoute(BaseModel):
+    """Routing decision for which Pinecone index to use"""
+    selected_index: str = Field(
+        ..., 
+        description="Name of the Pinecone index to use (e.g., 'jj-innovation-ideas', 'research-papers', 'patents')"
+    )
+    reasoning: str = Field(..., description="Reasoning for selecting this index")
+
+
+# Configuration for available indices - domain-specific innovation data sources
+AVAILABLE_INDICES = {
+    "itonics": {
+        "description": "Itonics innovation platform data",
+        "purpose": "Finding innovation ideas, trends, and opportunities from the Itonics database",
+        "keywords": ["itonics", "innovation", "ideas", "trends", "opportunities", "business", "market"]
+    },
+    "genai-governance": {
+        "description": "GenAI governance and AI policy data",
+        "purpose": "Finding insights on AI governance, compliance, policies, and responsible AI practices",
+        "keywords": ["genai", "ai governance", "governance", "compliance", "policy", "responsible ai", "ethics", "regulation"]
+    },
+    "nexus": {
+        "description": "Nexus innovation network data",
+        "purpose": "Finding innovation ideas and collaborative opportunities from the Nexus platform",
+        "keywords": ["nexus", "collaboration", "partnerships", "innovation", "network", "ecosystem"]
+    }
+}
+
+
 class FlowState(BaseModel):
     id: str = ""
     user_message: str = "I have an idea regarding how to improve supply chain forecasting, can you tell me which ideas are already raised?"
@@ -52,10 +81,33 @@ class FlowState(BaseModel):
     innovation_result: Optional[InnovationResult] = None
     research_query: Optional[str] = None
     user_intent: str = ""
+    selected_index: str = "jj-innovation-ideas"  # Track which index to use
+    index_routing_reason: str = ""  # Track why this index was selected
 
 
 @persist()
 class DeepResearchFlow(Flow[FlowState]):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Initialize tool instances for each index
+        self.tools_by_index = {
+            index_name: self._create_tool_for_index(index_name)
+            for index_name in AVAILABLE_INDICES.keys()
+        }
+    
+    def _create_tool_for_index(self, index_name: str) -> PineconeSearchTool:
+        """Create a Pinecone tool instance for a specific index"""
+        tool = PineconeSearchTool()
+        # Override the index name in the tool
+        import os
+        from pinecone import Pinecone
+        pc = Pinecone()
+        tool._index = pc.Index(index_name)
+        tool._namespace = os.getenv("NAMESPACE", "default")
+        tool.name = f"search_{index_name.replace('-', '_')}"
+        tool.description = f"Search {AVAILABLE_INDICES[index_name]['description']}"
+        return tool
+    
     def add_message(self, role: str, content: str):
         """Add a message to the message history"""
         new_message = Message(role=role, content=content)
@@ -69,6 +121,58 @@ class DeepResearchFlow(Flow[FlowState]):
 
         return self.state.user_message
 
+    def _route_to_index(self) -> str:
+        """Analyze research query and route to the appropriate Pinecone index"""
+        llm = LLM(model="gpt-4-mini", temperature=0.1, response_format=IndexRoute)
+        
+        # Build the index options string
+        index_options = "\n".join(
+            f"- {name}: {config['description']} | Purpose: {config['purpose']}"
+            for name, config in AVAILABLE_INDICES.items()
+        )
+        
+        prompt = f"""
+        === TASK ===
+        You are an intelligent router that determines which database/index to query based on the user's research query.
+        
+        === AVAILABLE INDICES ===
+        {index_options}
+        
+        === CONVERSATION CONTEXT ===
+        **User Message:** {self.state.user_message}
+        **Research Query:** {self.state.research_query}
+        **Recent Conversation:**
+        {self.state.message_history[-3:] if self.state.message_history else 'No context'}
+        
+        === INSTRUCTIONS ===
+        Analyze the research query and select the most appropriate index to search.
+        Consider:
+        1. Keywords in the research query
+        2. The type of information being sought
+        3. The context of the conversation
+        4. Which index would be most useful for answering the user's question
+        
+        Return the index name that best matches the query intent.
+        
+        === EXAMPLES ===
+        "What innovation ideas exist for supply chain optimization?" → "jj-innovation-ideas"
+        "Find recent research papers on AI and machine learning" → "research-papers"
+        "Are there any patents related to blockchain technology?" → "patents"
+        """
+        
+        response = llm.call(prompt)
+        
+        # Validate the selected index
+        selected_index = response.selected_index
+        if selected_index not in AVAILABLE_INDICES:
+            # Fallback to default if invalid
+            selected_index = "jj-innovation-ideas"
+        
+        self.state.selected_index = selected_index
+        self.state.index_routing_reason = response.reasoning
+        
+        return selected_index
+    
     @router(starting_flow)
     def routing_intent(self):
         llm = LLM(model="gpt-4.1-mini", temperature=0.1, response_format=RouterIntent)
@@ -188,16 +292,24 @@ class DeepResearchFlow(Flow[FlowState]):
     def handle_research(self):
         print(f"Starting research with query: {self.state.research_query}")
         
+        # Route to the appropriate index based on the query
+        selected_index = self._route_to_index()
+        print(f"Routing to index: {selected_index} - Reason: {self.state.index_routing_reason}")
+        
+        # Get the tool for the selected index
+        selected_tool = self.tools_by_index[selected_index]
+        index_config = AVAILABLE_INDICES[selected_index]
 
-        # Create an Agent that will use the Excel knowledge base
+        # Create an Agent that will use the selected index
         analyst = Agent(
-            role="Innovation & Research Analyst",
-            goal="Analyze the internal knowledge base to find relevant innovation ideas, trends, and insights for the user's query",
-            backstory="You are an expert analyst with deep access to an internal innovation knowledge base. "
-            "You excel at finding relevant ideas, categorizing innovation trends, and providing "
-            "comprehensive insights based on internal data. Always ground your answers in the data available.",
+            role="Research Analyst",
+            goal=f"Search the {index_config['description']} to find relevant information for the user's query",
+            backstory=f"You are an expert analyst with deep access to {index_config['description']}. "
+            f"Your expertise lies in {index_config['purpose'].lower()}. "
+            "You excel at finding relevant information and providing comprehensive insights based on available data. "
+            "Always ground your answers in the data available.",
             verbose=True,
-            tools=[PineconeSearchTool()],
+            tools=[selected_tool],
  
         )
         
